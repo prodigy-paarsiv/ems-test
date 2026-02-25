@@ -1,0 +1,93 @@
+# Dependencies
+node_modules/
+**/node_modules/
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+
+# Environment files (NEVER commit secrets)
+.env
+.env.*
+!.env.example
+server/.env
+vite_client/.env
+
+# Build outputs
+dist/
+build/
+out/
+.vite/
+vite_client/dist/
+server/public/assets/
+
+# Uploads & user-generated content
+server/uploads/
+server/public/uploads/
+uploads/
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.pdf
+!public/*.png
+!public/*.jpg
+!public/favicon.ico
+!public/logo*.png
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Testing
+coverage/
+.nyc_output/
+*.tsbuildinfo
+
+# Cache
+.cache/
+.parcel-cache/
+.eslintcache
+
+# OS files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*.swn
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*.backup
+
+# Mobile
+ios/
+android/
+.capacitor/
+
+# Misc
+*.tgz
+*.local
+dist-ssr
+
+# Test files created during development
+server/test-*.js
+server/check-*.js
+server/create-*.js

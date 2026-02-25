@@ -1,0 +1,491 @@
+import axios from 'axios';
+import logger from './logger.js';
+
+// Determine base URL: use env var, or default to backend URL in production, or relative path in dev
+const getBaseURL = () => {
+  // Priority 1: In development mode, always use relative path (Vite proxy)
+  // This ensures local development uses localhost:10000 via Vite proxy
+  const isDevelopment = import.meta.env.DEV || import.meta.env.MODE === 'development';
+  if (isDevelopment) {
+    // In development, always use relative path which Vite proxies to localhost:10000
+    // This allows local backend development without CORS issues
+    return '/api';
+  }
+  
+  // Priority 2: In production, use explicit environment variable
+  // Check both PROD and MODE to handle Vercel deployments correctly
+  const isProduction = import.meta.env.PROD || import.meta.env.MODE === 'production';
+  if (isProduction) {
+    // Priority 2a: Use explicit API URL
+    if (import.meta.env.VITE_API_URL) {
+      const apiUrl = import.meta.env.VITE_API_URL;
+      // Ensure it ends with /api for consistency
+      return apiUrl.endsWith('/api') ? apiUrl : `${apiUrl}/api`;
+    }
+    
+    // Priority 2b: Use backend URL and append /api
+    if (import.meta.env.VITE_BACKEND_URL) {
+      const backendUrl = import.meta.env.VITE_BACKEND_URL;
+      return `${backendUrl}/api`;
+    }
+    
+    // Priority 2c: Try production-specific env vars
+    const fallbackUrl = import.meta.env.VITE_PRODUCTION_API_URL || import.meta.env.VITE_PRODUCTION_BACKEND_URL;
+    if (fallbackUrl) {
+      return fallbackUrl.endsWith('/api') ? fallbackUrl : `${fallbackUrl}/api`;
+    }
+    
+    // Priority 2d: Fallback to relative path (may work if same domain)
+    logger.warn('VITE_API_URL or VITE_BACKEND_URL not set in production. Using relative path.');
+    return '/api';
+  }
+  
+  // Fallback: use relative path
+  return '/api';
+};
+
+// Helper function to get backend base URL (without /api) for static files like uploads
+export const getBackendBaseURL = () => {
+  // Development: use same-origin so /uploads hits Vite proxy
+  const isDevelopment = import.meta.env.DEV || import.meta.env.MODE === 'development';
+  if (isDevelopment) {
+    return '';
+  }
+
+  // Priority 1: Use explicit backend URL
+  if (import.meta.env.VITE_BACKEND_URL) {
+    return import.meta.env.VITE_BACKEND_URL;
+  }
+  
+  // Priority 2: Derive from API URL
+  if (import.meta.env.VITE_API_URL) {
+    // Remove /api if present
+    return import.meta.env.VITE_API_URL.replace(/\/api\/?$/, '');
+  }
+  
+  // Priority 3: Production - require explicit environment variable
+  const isProduction = import.meta.env.PROD || import.meta.env.MODE === 'production';
+  if (isProduction) {
+    // Use environment variable if set
+    const prodUrl = import.meta.env.VITE_PRODUCTION_BACKEND_URL || import.meta.env.VITE_PRODUCTION_API_URL;
+    if (prodUrl) {
+      return prodUrl.replace(/\/api\/?$/, '');
+    }
+    // Fallback to relative path (may work if frontend and backend are on same domain)
+    return ''; // Empty string means relative path
+  }
+  
+  // Priority 4: Development default (matches backend default port)
+  return 'http://localhost:10000';
+};
+
+// Helper function to convert relative upload paths to full URLs
+export const getUploadUrl = (relativePath) => {
+  // Handle null, undefined, or empty values
+  if (!relativePath) return null;
+  
+  // Convert to string if it's not already (handles objects, numbers, etc.)
+  let path = relativePath;
+  if (typeof relativePath !== 'string') {
+    // If it's an object with a url property, use that
+    if (relativePath && typeof relativePath === 'object' && relativePath.url) {
+      path = relativePath.url;
+    } else if (relativePath && typeof relativePath === 'object' && relativePath.filename) {
+      // If it has filename, construct path
+      path = `/uploads/${relativePath.filename}`;
+    } else {
+      // Try to convert to string
+      path = String(relativePath);
+    }
+  }
+  
+  // Ensure it's a string at this point
+  if (typeof path !== 'string' || !path) {
+    return null;
+  }
+  
+  // If already a full URL, return as is
+  if (path.startsWith('http://') || path.startsWith('https://')) {
+    return path;
+  }
+  
+  // If it's a relative path starting with /uploads, prepend backend URL
+  if (path.startsWith('/uploads')) {
+    return `${getBackendBaseURL()}${path}`;
+  }
+  
+  // If it's just a filename or path without leading slash, add /uploads
+  if (path.startsWith('uploads')) {
+    return `${getBackendBaseURL()}/${path}`;
+  }
+  
+  // Default: assume it's a relative path
+  return `${getBackendBaseURL()}/uploads/${path}`;
+};
+
+// Debug logging (development only - removed from production for security)
+// Check multiple conditions to ensure we're truly in development
+// In production builds, PROD should be true, DEV should be false, and MODE should be 'production'
+const isDevelopment = import.meta.env.MODE === 'development' || (import.meta.env.DEV && !import.meta.env.PROD);
+// Removed console.log statements for production
+
+const instance = axios.create({
+  baseURL: getBaseURL(),
+  withCredentials: true, // Essential for cookies
+});
+
+// Request interceptor to add Authorization header and CSRF token
+instance.interceptors.request.use(
+  (config) => {
+    // Normalize URL to avoid double /api when baseURL ends with /api
+    try {
+      const base = instance.defaults.baseURL || '';
+      if (typeof config.url === 'string') {
+        const endsWithApi = /\/api\/?$/.test(base);
+        if (endsWithApi && config.url.startsWith('/api/')) {
+          // Strip the leading /api from the path so base/api + /v1/...
+          config.url = config.url.replace(/^\/api\//, '/');
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // SECURITY FIX: Tokens are stored in httpOnly cookies by the server
+    // HttpOnly cookies are sent automatically with requests when withCredentials: true
+    // The server's extractToken() function checks cookies first, then Authorization header
+    // We ensure withCredentials is true for all requests to send cookies automatically
+    config.withCredentials = true;
+    
+    // Try to get token from cookie (if non-httpOnly cookie exists) for Authorization header
+    // This is a fallback - httpOnly cookies are sent automatically but can't be read by JS
+    try {
+      if (typeof document !== 'undefined') {
+        // Check if this is an auth endpoint (login/register) - tokens are expected to be missing
+        const isAuthEndpoint = config.url && (
+          config.url.includes('/auth/login') || 
+          config.url.includes('/auth/register') ||
+          config.url.includes('/password/forgot-password') ||
+          config.url.includes('/password/reset-password')
+        );
+        
+        if (!isAuthEndpoint) {
+          // Try to get token from cookie (if non-httpOnly cookie exists)
+          // Most tokens are httpOnly and can't be read, but we try as fallback
+          const cookies = document.cookie.split('; ');
+          const jwtCookie = cookies.find(c => c.startsWith('jwt='));
+          
+          if (jwtCookie) {
+            const token = jwtCookie.split('=')[1];
+            config.headers = config.headers || {};
+            // Only add if not already set (allows manual override if needed)
+            if (!config.headers.Authorization && token) {
+              config.headers.Authorization = `Bearer ${token}`;
+            }
+          }
+          // If no cookie token found, rely on httpOnly cookie being sent automatically
+          // The server will authenticate via cookie if Authorization header is missing
+        }
+      }
+    } catch (error) {
+      // Silently handle error
+    }
+
+    // Add CSRF header for state-changing requests
+    // Check both cookie (for same-site) and localStorage (for cross-site)
+    try {
+      const method = (config.method || 'get').toLowerCase();
+      if (typeof document !== 'undefined' && ['post','put','patch','delete'].includes(method)) {
+        // Check if this is an auth endpoint that doesn't require CSRF (login/register/password reset/refresh)
+        const isAuthEndpoint = config.url && (
+          config.url.includes('/auth/login') || 
+          config.url.includes('/auth/register') ||
+          config.url.includes('/auth/refresh-token') ||
+          config.url.includes('/password/forgot-password') ||
+          config.url.includes('/password/reset-password')
+        );
+        
+        // CSRF tokens are not required for login/register/password reset endpoints
+        // These are allowlisted in the backend CSRF middleware
+        if (!isAuthEndpoint) {
+          // First try to get from cookie (same-site)
+          let csrf = undefined;
+          try {
+            const csrfCookie = document.cookie.split('; ').find(c => c.startsWith('csrfToken='));
+            csrf = csrfCookie ? csrfCookie.split('=')[1] : undefined;
+          } catch {
+            // Cookie parsing failed
+          }
+          
+          // SECURITY NOTE: CSRF tokens in localStorage are acceptable for cross-site scenarios
+          // CSRF tokens are not sensitive secrets - they're meant to be readable by JavaScript
+          // for the double-submit cookie pattern. They cannot be used alone to authenticate.
+          // See SECURITY.md for full documentation.
+          // If not in cookie, try localStorage (cross-site scenario only)
+          if (!csrf && typeof window !== 'undefined') {
+            try {
+              csrf = localStorage.getItem('csrfToken');
+            } catch {
+              // localStorage access failed
+            }
+          }
+          
+          if (csrf) {
+            config.headers = config.headers || {};
+            config.headers['x-csrf-token'] = csrf;
+          } else {
+            // Removed console.warn for production
+          }
+        }
+      }
+    } catch (error) {
+      // Silently handle error
+    }
+
+    // Removed console.log statements for production
+    return config;
+  },
+  (error) => {
+    return Promise.reject(error);
+  }
+);
+
+// Track if we're currently refreshing to avoid multiple refresh attempts
+let isRefreshing = false;
+let failedQueue = [];
+
+const processQueue = (error, token = null) => {
+  failedQueue.forEach(prom => {
+    if (error) {
+      prom.reject(error);
+    } else {
+      prom.resolve(token);
+    }
+  });
+  
+  failedQueue = [];
+};
+
+// Response interceptor to handle errors and token refresh
+instance.interceptors.response.use(
+  (response) => {
+    // SECURITY FIX: Refresh tokens are stored in httpOnly cookies by the server
+    // Do not store tokens in localStorage (XSS vulnerability)
+    // Cookies are automatically sent with withCredentials: true
+    return response;
+  },
+  async (error) => {
+    const originalRequest = error.config;
+    
+    // Handle connection errors gracefully (backend not running)
+    const isConnectionError = error.code === 'ECONNREFUSED' || 
+                             error.code === 'ECONNRESET' ||
+                             error.message?.includes('Network Error') ||
+                             error.message?.includes('ERR_CONNECTION_REFUSED') ||
+                             error.message?.includes('ERR_NETWORK');
+    
+    if (isConnectionError) {
+      // Backend is not running - reject silently without logging
+      // This prevents noisy console errors when backend is down
+      return Promise.reject(error);
+    }
+    
+    // Handle 401 errors - attempt token refresh
+    if (error.response?.status === 401 && !originalRequest._retry) {
+      const errorCode = error.response?.data?.code;
+      if (errorCode === 'PASSWORD_CHANGED') {
+        if (typeof window !== 'undefined') {
+          if (window.location.pathname !== '/login' && window.location.pathname !== '/') {
+            window.location.href = '/login';
+          }
+        }
+        return Promise.reject(error);
+      }
+      // Don't attempt refresh for auth endpoints (login, register, password reset)
+      const isAuthEndpoint = originalRequest.url && (
+        originalRequest.url.includes('/auth/login') ||
+        originalRequest.url.includes('/auth/register') ||
+        originalRequest.url.includes('/auth/refresh-token') ||
+        originalRequest.url.includes('/password/forgot-password') ||
+        originalRequest.url.includes('/password/reset-password')
+      );
+
+      if (isAuthEndpoint) {
+        // For auth endpoints, redirect to login
+        if (window.location.pathname !== '/login' && window.location.pathname !== '/') {
+          window.location.href = '/login';
+        }
+        return Promise.reject(error);
+      }
+
+      // If we're already refreshing, queue this request
+      if (isRefreshing) {
+        return new Promise((resolve, reject) => {
+          failedQueue.push({ resolve, reject });
+        })
+          .then(token => {
+            originalRequest.headers.Authorization = `Bearer ${token}`;
+            return instance(originalRequest);
+          })
+          .catch(err => {
+            return Promise.reject(err);
+          });
+      }
+
+      originalRequest._retry = true;
+      isRefreshing = true;
+
+      try {
+        // SECURITY FIX: Get refresh token from cookie only (not localStorage)
+        // Cookies are automatically sent with withCredentials: true
+        // The server sets refreshToken in httpOnly cookie via generateToken()
+        // Note: httpOnly cookies cannot be read by JavaScript, but they're sent automatically
+        let refreshToken = null;
+        let refreshTokenPresent = false;
+        
+        // Try to get from cookie (for non-httpOnly cookies only, if any)
+        // Most refresh tokens should be httpOnly, so this may not be accessible
+        if (typeof document !== 'undefined') {
+          const cookies = document.cookie.split('; ');
+          const refreshCookie = cookies.find(c => c.startsWith('refreshToken='));
+          if (refreshCookie) {
+            refreshToken = refreshCookie.split('=')[1];
+          }
+          const refreshFlag = cookies.find(c => c.startsWith('refreshTokenPresent='));
+          if (refreshFlag) {
+            refreshTokenPresent = true;
+          }
+        }
+
+        // If no refresh token flag is present, skip refresh to avoid noisy 401s
+        if (!refreshTokenPresent) {
+          isRefreshing = false;
+          processQueue(error, null);
+          if (typeof window !== 'undefined') {
+            if (window.location.pathname !== '/login' && window.location.pathname !== '/') {
+              window.location.href = '/login';
+            }
+          }
+          return Promise.reject(error);
+        }
+
+        // Proceed with refresh - httpOnly cookie will be sent automatically even if we can't read it
+        // If refresh fails, we'll redirect to login below
+
+        // Determine which refresh endpoint to use based on role
+        // SECURITY: Get role from cookie (set during login), not localStorage or Redux store
+        // This is more reliable than accessing Redux store from a utility file
+        // Fallback to 'employee' if role cannot be determined
+        let role = 'employee';
+        try {
+          // Get role from cookie (set during login in Auth components)
+          if (typeof document !== 'undefined') {
+            const cookies = document.cookie.split('; ');
+            const roleCookie = cookies.find(c => c.startsWith('role='));
+            if (roleCookie) {
+              role = roleCookie.split('=')[1];
+            }
+          }
+          
+          // If no role cookie found, try to infer from token payload (last resort)
+          // Note: This is a fallback - role should always be in cookie after login
+          if (role === 'employee' && refreshToken) {
+            try {
+              // Decode JWT token to get role (without verification, just for endpoint selection)
+              const tokenParts = refreshToken.split('.');
+              if (tokenParts.length === 3) {
+                const payload = JSON.parse(atob(tokenParts[1]));
+                role = payload.role || 'employee';
+              }
+            } catch {
+              // If decoding fails, use default 'employee'
+            }
+          }
+        } catch {
+          // Fallback to employee if role cannot be determined
+          role = 'employee';
+        }
+        
+        const refreshEndpoint = role === 'admin' 
+          ? '/v1/admin/auth/refresh-token'
+          : '/v1/employee/auth/refresh-token';
+
+        // Call refresh token endpoint
+        // SECURITY FIX: Refresh token is sent automatically via httpOnly cookie
+        // The server will read the refreshToken from the cookie
+        // If we have a readable refresh token (non-httpOnly), include it in header as fallback
+        const refreshConfig = {
+          withCredentials: true,
+        };
+        
+        // Only add Authorization header if we have a readable refresh token
+        // Otherwise, rely on httpOnly cookie being sent automatically
+        if (refreshToken) {
+          refreshConfig.headers = {
+            Authorization: `Bearer ${refreshToken}`,
+          };
+        }
+
+        const refreshResponse = await axios.post(
+          `${instance.defaults.baseURL}${refreshEndpoint}`,
+          {},
+          refreshConfig
+        );
+
+        const { token: newToken, csrfToken: newCsrfToken } = refreshResponse.data;
+
+        // SECURITY FIX: Tokens are stored in httpOnly cookies by the server
+        // Do not store tokens in localStorage (XSS vulnerability)
+        // The server sets new tokens in httpOnly cookies automatically
+        // Use the token from response for Authorization header (temporary, in-memory only)
+        // CSRF token is not httpOnly (needs to be readable by JS for double-submit pattern)
+        // See SECURITY.md for documentation on CSRF token storage
+
+        // Update the original request with new token
+        if (newToken) {
+          originalRequest.headers.Authorization = `Bearer ${newToken}`;
+        }
+        if (newCsrfToken && ['post', 'put', 'patch', 'delete'].includes(originalRequest.method?.toLowerCase())) {
+          originalRequest.headers['x-csrf-token'] = newCsrfToken;
+          // CSRF token is stored in cookie by server, but we also need it in header
+          // This is safe because CSRF tokens are not sensitive (they're meant to be readable)
+        }
+
+        // Process queued requests (pass token for Authorization header, but don't store)
+        processQueue(null, newToken);
+        isRefreshing = false;
+
+        // Retry the original request
+        return instance(originalRequest);
+      } catch (refreshError) {
+        // Refresh failed, redirect to login
+        // SECURITY FIX: Tokens are in httpOnly cookies, cleared by server on logout
+        // No need to clear localStorage (tokens aren't stored there anymore)
+        processQueue(refreshError, null);
+        isRefreshing = false;
+
+        if (typeof window !== 'undefined') {
+          // Clear only non-sensitive localStorage data if needed
+          // Tokens are in cookies and will be cleared by server
+          if (window.location.pathname !== '/login' && window.location.pathname !== '/') {
+            window.location.href = '/login';
+          }
+        }
+
+        return Promise.reject(refreshError);
+      }
+    }
+    
+    // Handle 403 errors - log helpful message
+    if (error.response?.status === 403) {
+      const message = error.response?.data?.message || 'Access forbidden';
+      if (message.includes('admin') || message.includes('Access restricted')) {
+        // Don't auto-redirect for 403, let user see the error message
+      }
+    }
+    
+    return Promise.reject(error);
+  }
+);
+
+export default instance;
